@@ -10,7 +10,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import joinedload
 from datetime import datetime, date
 from app.database import db
-from app.helpers import ok, db_error_response
+from app.helpers import ok, bad_request, db_error_response
 from app.models import Obra, Region, Constructora, PresupuestoObra, Informe, Supervisor, Personal
 
 public_bp = Blueprint("public", __name__)
@@ -60,7 +60,43 @@ def _derive_obra_status(obra: Obra, latest_avance_fisico: int) -> str:
     return "en_progreso"
 
 
-def _informes_por_obra() -> dict:
+DEFAULT_PAGE_LIMIT = 50
+MAX_PAGE_LIMIT = 200
+
+
+def _parse_pagination_params():
+    """Valida los parámetros query `limit` y `offset`.
+
+    Retorna `(limit, offset, None)` si son válidos o `(None, None, response_400)`.
+    """
+    raw_limit = request.args.get("limit")
+    raw_offset = request.args.get("offset")
+
+    if raw_limit is None or raw_limit == "":
+        limit = DEFAULT_PAGE_LIMIT
+    else:
+        try:
+            limit = int(raw_limit)
+        except (ValueError, TypeError):
+            return None, None, bad_request("El parámetro 'limit' debe ser un entero positivo.")
+        if limit < 1:
+            return None, None, bad_request("El parámetro 'limit' debe ser un entero positivo (>= 1).")
+        limit = min(limit, MAX_PAGE_LIMIT)
+
+    if raw_offset is None or raw_offset == "":
+        offset = 0
+    else:
+        try:
+            offset = int(raw_offset)
+        except (ValueError, TypeError):
+            return None, None, bad_request("El parámetro 'offset' debe ser un entero mayor o igual a 0.")
+        if offset < 0:
+            return None, None, bad_request("El parámetro 'offset' debe ser un entero mayor o igual a 0.")
+
+    return limit, offset, None
+
+
+def _informes_por_obra(obra_ids=None) -> dict:
     """El último informe y el total de informes de cada obra, en dos consultas.
 
     Antes esto se resolvía obra por obra: por cada una de las 1,247 obras se
@@ -71,12 +107,18 @@ def _informes_por_obra() -> dict:
     capítulo daba como objetivo—. El coste no estaba en PostgreSQL sino en el
     número de viajes.
     """
-    totales = dict(
-        db.session.query(Informe.id_obra, func.count(Informe.id_informe))
-        .group_by(Informe.id_obra).all()
-    )
+    if obra_ids is not None and len(obra_ids) == 0:
+        return {}
+
+    totales_q = db.session.query(Informe.id_obra, func.count(Informe.id_informe))
+    ultimos_q = Informe.query
+    if obra_ids is not None:
+        totales_q = totales_q.filter(Informe.id_obra.in_(obra_ids))
+        ultimos_q = ultimos_q.filter(Informe.id_obra.in_(obra_ids))
+
+    totales = dict(totales_q.group_by(Informe.id_obra).all())
     ultimos = {}
-    for inf in (Informe.query
+    for inf in (ultimos_q
                 .order_by(Informe.id_obra, Informe.ano_infor, Informe.mes)
                 .all()):
         ultimos[(inf.id_obra or "").strip()] = inf
@@ -139,18 +181,34 @@ def get_public_obras():
     if request.method == "OPTIONS":
         return _cors_preflight_response()
 
+    limit, offset, err_response = _parse_pagination_params()
+    if err_response is not None:
+        return _add_cors_headers(err_response)
+
     try:
+        total = db.session.query(func.count(Obra.id_obra)).scalar() or 0
+
+        # Consulta 100% parametrizada (SQLAlchemy/psycopg2 enlaza LIMIT %s OFFSET %s)
         obras = (Obra.query
                  .options(joinedload(Obra.region),
                           joinedload(Obra.constructora),
                           joinedload(Obra.supervisor).joinedload(Supervisor.personal))
+                 .order_by(Obra.id_obra.asc())
+                 .limit(limit)
+                 .offset(offset)
                  .all())
-        informes = _informes_por_obra()
-        presupuestos = {
-            (pid or "").strip(): float(total or 0)
-            for pid, total in db.session.query(
-                PresupuestoObra.id_obra, PresupuestoObra.presupuesto_total).all()
-        }
+
+        obra_ids = [o.id_obra for o in obras]
+        informes = _informes_por_obra(obra_ids)
+        presupuestos = (
+            {
+                (pid or "").strip(): float(total_p or 0)
+                for pid, total_p in db.session.query(
+                    PresupuestoObra.id_obra, PresupuestoObra.presupuesto_total
+                ).filter(PresupuestoObra.id_obra.in_(obra_ids)).all()
+            }
+            if obra_ids else {}
+        )
         result = []
 
         for obra in obras:
@@ -187,7 +245,18 @@ def get_public_obras():
                 "ultimoInformeFecha": informe_data["ultimo_informe_fecha"],
             })
 
-        return _add_cors_headers(ok(result))
+        payload = {
+            "success": True,
+            "message": "OK",
+            "data": result,
+            "pagination": {
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "has_more": (offset + len(result)) < total,
+            },
+        }
+        return _add_cors_headers((jsonify(payload), 200))
     except Exception as exc:
         return _add_cors_headers(db_error_response(exc))
 
